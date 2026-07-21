@@ -38,7 +38,7 @@ df['description'] = df['description'].str.strip()
 
 # OPTIMIZATION: Limit dataset size for faster processing
 # Change MAX_PRODUCTS to process more/fewer items
-MAX_PRODUCTS = None  # Process only first 500 products (change to None for all)
+MAX_PRODUCTS = None
 if MAX_PRODUCTS and len(df) > MAX_PRODUCTS:
     print(f"⚠️  Limiting dataset to first {MAX_PRODUCTS} products for faster processing")
     df = df.head(MAX_PRODUCTS)

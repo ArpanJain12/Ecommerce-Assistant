@@ -25,7 +25,7 @@ with st.sidebar:
     uploaded_file = st.file_uploader("Choose a product image", type=["jpg", "png", "jpeg"])
     if uploaded_file:
         image = Image.open(uploaded_file)
-        st.image(image, caption="Uploaded Image", use_column_width=True)
+        st.image(image, caption="Uploaded Image", use_container_width=True)
 
 # Display Chat History
 for message in st.session_state.messages:
@@ -44,7 +44,7 @@ for message in st.session_state.messages:
                          img_path = f"dataset/images/{item['product_id']}.jpg"
                     
                     if img_path and os.path.exists(img_path):
-                        st.image(img_path, use_column_width=True)
+                        st.image(img_path, use_container_width=True)
                     
                     st.caption(f"**{item['title']}**")
                     st.caption(f"{item['description']}")

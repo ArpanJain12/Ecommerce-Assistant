@@ -1,7 +1,7 @@
 import os
 import requests
 from dotenv import load_dotenv
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 import torch
 from transformers import CLIPProcessor, CLIPModel
@@ -10,9 +10,8 @@ from pinecone import Pinecone
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
-# -------------------------------------------------
+
 # Load environment variables
-# -------------------------------------------------
 load_dotenv()
 
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
@@ -21,24 +20,25 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 if not PINECONE_API_KEY or not OPENROUTER_API_KEY:
     raise ValueError("Missing API keys. Check your .env file.")
 
-# -------------------------------------------------
+
 # Configuration
-# -------------------------------------------------
 INDEX_NAME = "multimodal"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", 0.30))
+DEBUG_RETRIEVAL = True
 
 print("Pinecone key loaded:", bool(PINECONE_API_KEY))
 print("OpenRouter key loaded:", bool(OPENROUTER_API_KEY))
 
-# -------------------------------------------------
+
 # Pinecone Initialization
-# -------------------------------------------------
+
 pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(INDEX_NAME)
 
-# -------------------------------------------------
+
 # Load CLIP
-# -------------------------------------------------
+
 clip_model = CLIPModel.from_pretrained(
     "openai/clip-vit-base-patch32"
 ).to(DEVICE)
@@ -47,9 +47,9 @@ clip_processor = CLIPProcessor.from_pretrained(
     "openai/clip-vit-base-patch32"
 )
 
-# -------------------------------------------------
+
 # OpenRouter LLM Call
-# -------------------------------------------------
+
 def generate_with_openrouter(messages: List[Dict]) -> str:
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
@@ -79,10 +79,10 @@ def generate_with_openrouter(messages: List[Dict]) -> str:
         print("OpenRouter error:", e)
         return "Sorry, I couldn't generate a response."
 
-# -------------------------------------------------
+
 # Embedding Functions
-# -------------------------------------------------
-def embed_text(text: str) -> list[float]:
+
+def embed_text(text: str) -> List[float]:
     inputs = clip_processor(
         text=[text],
         return_tensors="pt",
@@ -112,7 +112,7 @@ def embed_text(text: str) -> list[float]:
     return text_features[0].cpu().tolist()
 
 
-def embed_image(image_path: str) -> list[float]:
+def embed_image(image_path: str) -> List[float]:
     image = Image.open(image_path).convert("RGB")
 
     inputs = clip_processor(
@@ -141,12 +141,11 @@ def embed_image(image_path: str) -> list[float]:
     return image_features[0].cpu().tolist()
 
 
-# -------------------------------------------------
+
 # Main Retrieval + Generation
-# -------------------------------------------------
 def query_vector_db(
-    text: str | None = None,
-    image: str | None = None,
+    text: Optional[str] = None,
+    image: Optional[str] = None,
     history: List[Dict] = None
 ) -> Dict:
 
@@ -156,35 +155,61 @@ def query_vector_db(
             "retrieved_items": []
         }
 
-    # Determine query embedding
+    # Determine which modalities to search and compute corresponding query vectors
+    search_types = []
+    query_vecs = {}
+    query_text = text or ("What is this product?" if image else "")
+
     if text and not image:
-        query_vec = embed_text(text)
-        query_text = text
-
+        search_types = ["text"]
+        query_vecs["text"] = embed_text(text)
     elif image and not text:
-        query_vec = embed_image(image)
-        query_text = "What is this product?"
-
+        search_types = ["image"]
+        query_vecs["image"] = embed_image(image)
     else:
-        text_vec = embed_text(text)
-        image_vec = embed_image(image)
-        query_vec = [(t + i) / 2 for t, i in zip(text_vec, image_vec)]
-        query_text = text
+        # Both provided: compute both embeddings and search both separately
+        search_types = ["text", "image"]
+        query_vecs["text"] = embed_text(text)
+        query_vecs["image"] = embed_image(image)
 
     retrieved_info = ""
     retrieved_items = []
+    seen_ids = set()
 
-    for qtype in ["text", "image"]:
+    # Search each requested modality independently, filter by score, and dedupe
+    for qtype in search_types:
+        vec = query_vecs[qtype]
         results = index.query(
-            vector=query_vec,
+            vector=vec,
             top_k=5,
             include_metadata=True,
             filter={"type": {"$eq": qtype}}
         )
 
         for match in results.get("matches", []):
+            # Similarity score debugging
+            try:
+                print(
+                    "Score:",
+                    round(match["score"], 4),
+                    "Product:",
+                    match.get("metadata", {}).get("name")
+                )
+            except Exception:
+                # fallback if score missing
+                print("Score: N/A Product:", match.get("metadata", {}).get("name"))
+
+            # Threshold filtering
+            if match.get("score", 0) < SIMILARITY_THRESHOLD:
+                continue
+
             md = match.get("metadata", {})
             product_id = match["id"].split("_")[0]
+
+            # Prevent duplicate products returned across modalities
+            if product_id in seen_ids:
+                continue
+            seen_ids.add(product_id)
 
             retrieved_info += (
                 f"- Name: {md.get('name')}, "
@@ -198,7 +223,8 @@ def query_vector_db(
                 "category": md.get("category"),
                 "price": md.get("price"),
                 "description": f"{md.get('category')} – ${md.get('price')}",
-                "type": qtype
+                "type": qtype,
+                "score": match.get("score", 0)
             })
 
     system_prompt = f"""You are a helpful e-commerce assistant.
@@ -232,9 +258,8 @@ Answer clearly and concisely. If the user asks about previous products, use the 
         "retrieved_items": retrieved_items
     }
 
-# -------------------------------------------------
+
 # Test
-# -------------------------------------------------
 if __name__ == "__main__":
     res = query_vector_db(text="What is the price of samsung galaxy s24?")
     print(res["answer"])
